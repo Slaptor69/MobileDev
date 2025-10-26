@@ -1,0 +1,354 @@
+import Foundation
+
+// Базовый протокол для всего, что «рисуется» в консоли
+protocol CanvasUnit {
+    func drawCanvas() -> String
+}
+
+// Контракт на уникальный строковый идентификатор
+protocol HasId { var id: String { get } }
+
+// Простое универсальное хранилище в памяти
+final class Storage<T> {
+    private var data: [T] = []
+    func add(_ value: T) { data.append(value) }
+    func remove(at index: Int) -> T { data.remove(at: index) }
+    func clear() { data.removeAll() }
+    func getAll() -> [T] { data }
+    func setAll(_ values: [T]) { data = values }
+    subscript(index: Int) -> T { data[index] }
+    var size: Int { data.count }
+}
+
+// База заметки с generic-моделью, storage и жизненным циклом
+class Note<Data>: CanvasUnit, HasId {
+    let id: String = UUID().uuidString
+    private let storage: Storage<Data>
+    var data: Data {
+        didSet { storage.setAll([data]) }
+    }
+    init(_ storage: Storage<Data>, _ initial: Data) {
+        self.storage = storage
+        self.data = initial
+        storage.setAll([initial])
+    }
+    func update(_ value: Data) { self.data = value }
+    func willRemove() { storage.clear() }
+    func drawCanvas() -> String { "" }
+}
+
+// Интерфейс форматтера дат
+protocol DateFormatterProtocol {
+    func format(_ millis: TimeInterval) -> String
+}
+
+// Простой форматтер дат (yyyy-MM-dd HH:mm:ss)
+final class IsoDateFormatter: DateFormatterProtocol {
+    private let df: Foundation.DateFormatter = {
+        let f = Foundation.DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+    func format(_ millis: TimeInterval) -> String {
+        let date = Date(timeIntervalSince1970: millis / 1000.0)
+        return df.string(from: date)
+    }
+}
+
+// Модель данных для текстовой заметки
+struct TextNoteModel {
+    var title: String
+    var text: String
+    var createdAt: TimeInterval
+    var updatedAt: TimeInterval
+}
+
+// Модель данных для напоминания
+struct ReminderNoteModel {
+    var text: String
+    var done: Bool
+    var createdAt: TimeInterval
+    var updatedAt: TimeInterval
+}
+
+// Текстовая заметка с форматированием дат
+final class TextNote: Note<TextNoteModel> {
+    private let df: DateFormatterProtocol
+    init(_ storage: Storage<TextNoteModel>, _ model: TextNoteModel, _ df: DateFormatterProtocol) {
+        self.df = df
+        super.init(storage, model)
+    }
+    override func drawCanvas() -> String {
+        """
+        — Текстовая заметка —
+        Заголовок: \(data.title)
+        Создано: \(df.format(data.createdAt))
+        Изменено: \(df.format(data.updatedAt))
+        Текст:
+        \(data.text)
+        """
+    }
+}
+
+// Напоминание с форматированием дат
+final class ReminderNote: Note<ReminderNoteModel> {
+    private let df: DateFormatterProtocol
+    init(_ storage: Storage<ReminderNoteModel>, _ model: ReminderNoteModel, _ df: DateFormatterProtocol) {
+        self.df = df
+        super.init(storage, model)
+    }
+    override func drawCanvas() -> String {
+        """
+        — Напоминание —
+        Статус: \(data.done ? "сделано" : "не сделано")
+        Создано: \(df.format(data.createdAt))
+        Изменено: \(df.format(data.updatedAt))
+        Текст: \(data.text)
+        """
+    }
+}
+
+// Таблица заметок: хранит и рисует все заметки, поддерживает add/remove
+final class Notebook: CanvasUnit {
+    private let df: DateFormatterProtocol
+    private let textStore: Storage<TextNoteModel>
+    private let reminderStore: Storage<ReminderNoteModel>
+    private var notes: [AnyObject & CanvasUnit] = []
+
+    init(_ df: DateFormatterProtocol,
+         _ textStore: Storage<TextNoteModel> = Storage<TextNoteModel>(),
+         _ reminderStore: Storage<ReminderNoteModel> = Storage<ReminderNoteModel>()) {
+        self.df = df
+        self.textStore = textStore
+        self.reminderStore = reminderStore
+        for m in textStore.getAll() { notes.append(TextNote(textStore, m, df)) }
+        for m in reminderStore.getAll() { notes.append(ReminderNote(reminderStore, m, df)) }
+    }
+
+    func add(_ note: AnyObject & CanvasUnit) { notes.append(note) }
+
+    func remove(at index: Int) -> Bool {
+        guard notes.indices.contains(index) else { return false }
+        if let tn = notes[index] as? TextNote { tn.willRemove() }
+        else if let rn = notes[index] as? ReminderNote { rn.willRemove() }
+        notes.remove(at: index)
+        return true
+    }
+
+    func all() -> [AnyObject & CanvasUnit] { notes }
+
+    func drawCanvas() -> String {
+        var s = "==== Список заметок ====\n"
+        if notes.isEmpty { s += "(пусто)\n"; return s }
+        for (i, n) in notes.enumerated() {
+            if let t = n as? TextNote {
+                s += "[\(i)] Text: \(t.data.title) • \(df.format(t.data.updatedAt))\n"
+            } else if let r = n as? ReminderNote {
+                let mark = r.data.done ? "✓" : "·"
+                let head = r.data.text.count > 24 ? String(r.data.text.prefix(24)) : r.data.text
+                s += "[\(i)] Rem: \(head) (\(mark)) • \(df.format(r.data.updatedAt))\n"
+            } else {
+                s += "[\(i)] Note\n"
+            }
+        }
+        return s
+    }
+}
+
+// Результат чтения ввода: значение или отмена
+enum InputResult<T> {
+    case ok(T)
+    case canceled
+}
+
+// Консоль с поддержкой отменяемого ввода
+final class ConsoleUI {
+    private let cancelToken: String
+    init(cancelToken: String = "") { self.cancelToken = cancelToken }
+
+    func showMenuList(title: String, options: [String]) -> Int {
+        print("\n\(title)")
+        for (i, s) in options.enumerated() { print("\(i+1). \(s)") }
+        print("Выбор: ", terminator: "")
+        let raw = readLine()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let v = Int(raw) { return v - 1 } else { return -1 }
+    }
+
+    func showCanvas(_ unit: CanvasUnit) { print("\n" + unit.drawCanvas()) }
+
+    func readString(_ message: String = "Введите строковое значение: ") -> InputResult<String> {
+        print(message, terminator: "")
+        guard let raw = readLine() else { return .canceled }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s == cancelToken ? .canceled : .ok(s)
+    }
+
+    func readInt(_ message: String = "Введите целочисленное значение: ") -> InputResult<Int> {
+        print(message, terminator: "")
+        guard let raw = readLine() else { return .canceled }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s == cancelToken { return .canceled }
+        guard let v = Int(s) else { return .canceled }
+        return .ok(v)
+    }
+}
+
+// Меню команд с обработкой отмены
+final class Menu {
+    private let ui: ConsoleUI
+    private let notebook: Notebook
+    private let df: DateFormatterProtocol
+
+    private enum State { case home, newText, newReminder, exit }
+
+    init(_ ui: ConsoleUI, _ notebook: Notebook, _ df: DateFormatterProtocol) {
+        self.ui = ui
+        self.notebook = notebook
+        self.df = df
+    }
+
+    func run() {
+        var state: State = .home
+        while state != .exit {
+            switch state {
+            case .home: state = home()
+            case .newText: state = newText()
+            case .newReminder: state = newReminder()
+            case .exit: break
+            }
+        }
+    }
+
+    private func home() -> State {
+        ui.showCanvas(notebook)
+        let idx = ui.showMenuList(
+            title: "Меню",
+            options: ["Открыть по индексу", "Добавить текстовую", "Добавить напоминание", "Удалить по индексу", "Выход"]
+        )
+        switch idx {
+        case 0: openNoteByIndex(); return .home
+        case 1: return .newText
+        case 2: return .newReminder
+        case 3: deleteByIndex(); return .home
+        case 4: return .exit
+        default: return .home
+        }
+    }
+
+    private func openNoteByIndex() {
+        switch ui.readInt("Индекс заметки (Enter — отмена): ") {
+        case .ok(let i):
+            let all = notebook.all()
+            guard all.indices.contains(i) else { return }
+            if let t = all[i] as? TextNote { editText(t) }
+            else if let r = all[i] as? ReminderNote { editReminder(r) }
+        case .canceled: return
+        }
+    }
+
+    private func deleteByIndex() {
+        switch ui.readInt("Индекс для удаления (Enter — отмена): ") {
+        case .ok(let i):
+            print(notebook.remove(at: i) ? "Удалено" : "Не найдено")
+        case .canceled:
+            print("Отменено")
+        }
+    }
+
+    private func newText() -> State {
+        let title: String
+        switch ui.readString("Заголовок (Enter — отмена): ") {
+        case .ok(let s): title = s
+        case .canceled: print("Отменено"); return .home
+        }
+        let text: String
+        switch ui.readString("Текст (Enter — отмена): ") {
+        case .ok(let s): text = s
+        case .canceled: print("Отменено"); return .home
+        }
+        let store = Storage<TextNoteModel>()
+        let now = Date().timeIntervalSince1970 * 1000.0
+        let model = TextNoteModel(title: title.isEmpty ? "Без названия" : title,
+                                  text: text,
+                                  createdAt: now,
+                                  updatedAt: now)
+        store.add(model)
+        notebook.add(TextNote(store, model, df))
+        return .home
+    }
+
+    private func newReminder() -> State {
+        let text: String
+        switch ui.readString("Текст напоминания (Enter — отмена): ") {
+        case .ok(let s): text = s
+        case .canceled: print("Отменено"); return .home
+        }
+        let store = Storage<ReminderNoteModel>()
+        let now = Date().timeIntervalSince1970 * 1000.0
+        let model = ReminderNoteModel(text: text, done: false, createdAt: now, updatedAt: now)
+        store.add(model)
+        notebook.add(ReminderNote(store, model, df))
+        return .home
+    }
+
+    private func editText(_ note: TextNote) {
+        while true {
+            print(note.drawCanvas())
+            let idx = ui.showMenuList(title: "Текстовая заметка", options: ["Переименовать", "Изменить текст", "Назад"])
+            switch idx {
+            case 0:
+                if case .ok(let s) = ui.readString("Новый заголовок (Enter — отмена): ") {
+                    var m = note.data
+                    m.title = s
+                    m.updatedAt = Date().timeIntervalSince1970 * 1000.0
+                    note.update(m)
+                }
+            case 1:
+                if case .ok(let s) = ui.readString("Новый текст (Enter — отмена): ") {
+                    var m = note.data
+                    m.text = s
+                    m.updatedAt = Date().timeIntervalSince1970 * 1000.0
+                    note.update(m)
+                }
+            default:
+                return
+            }
+        }
+    }
+
+    private func editReminder(_ note: ReminderNote) {
+        while true {
+            print(note.drawCanvas())
+            let idx = ui.showMenuList(title: "Напоминание", options: ["Переключить статус", "Изменить текст", "Назад"])
+            switch idx {
+            case 0:
+                var m = note.data
+                m.done.toggle()
+                m.updatedAt = Date().timeIntervalSince1970 * 1000.0
+                note.update(m)
+            case 1:
+                if case .ok(let s) = ui.readString("Новый текст (Enter — отмена): ") {
+                    var m = note.data
+                    m.text = s
+                    m.updatedAt = Date().timeIntervalSince1970 * 1000.0
+                    note.update(m)
+                }
+            default:
+                return
+            }
+        }
+    }
+}
+
+// Сборка приложения и запуск
+func runApp() {
+    let ui = ConsoleUI()                 // пустая строка = отмена
+    let df = IsoDateFormatter()          // форматтер дат
+    let notebook = Notebook(df)
+    let menu = Menu(ui, notebook, df)
+    menu.run()
+    print("Пока!")
+}
+
+// Точка запуска
+runApp()
